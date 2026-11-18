@@ -82,8 +82,10 @@ def _upload_project_to_sandbox(sandbox) -> bool:
         if not responses or any(errors):
             raise RuntimeError(f"archive upload failed: {errors or 'no response'}")
 
+        # 沙箱内的 root 用户没有恢复宿主机文件所有者和权限所需的能力。
         unpack = sandbox.execute(
-            f"tar -xzf '{archive_path}' -C '{remote_dir}' && rm -f '{archive_path}'"
+            f"tar --no-same-owner --no-same-permissions -xzf '{archive_path}' "
+            f"-C '{remote_dir}' && rm -f '{archive_path}'"
         )
         if unpack.exit_code != 0:
             raise RuntimeError(f"archive extraction failed: {unpack.output}")

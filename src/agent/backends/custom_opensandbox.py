@@ -8,7 +8,9 @@ import base64
 import io
 import tarfile
 import json
+from contextlib import suppress
 from typing import Optional
+from uuid import uuid4
 
 from deepagents.backends.sandbox import (
     BaseSandbox, ExecuteResponse,
@@ -340,7 +342,7 @@ class CustomOpenSandbox(BaseSandbox):
             self._client = None
 
     # ============================================================
-    # 文件上传/下载（tar 流方式，高效可靠）
+    # 文件上传/下载
     # ============================================================
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
@@ -370,25 +372,49 @@ class CustomOpenSandbox(BaseSandbox):
             return f"Download failed: {e}"
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        """上传文件到容器（tar 流方式）"""
+        """从容器内写入文件，支持只读根文件系统上的可写挂载。"""
         results = []
         for path, content in files:
             try:
-                dir_name = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-                file_name = path.split("/")[-1]
-
-                tar_stream = io.BytesIO()
-                with tarfile.open(fileobj=tar_stream, mode="w") as tar:
-                    info = tarfile.TarInfo(name=file_name)
-                    info.size = len(content)
-                    tar.addfile(info, io.BytesIO(content))
-                tar_stream.seek(0)
-
-                self._container.put_archive(dir_name, tar_stream.read())
+                self._write_uploaded_file("/" + path.lstrip("/"), content)
                 results.append(FileUploadResponse(path=path, error=None))
             except Exception as e:
                 results.append(FileUploadResponse(path=path, error=str(e)))
         return results
+
+    def _write_uploaded_file(self, path: str, content: bytes) -> None:
+        temporary_path = f"{path}.upload-{uuid4().hex}"
+
+        def run(script: str, *args: str) -> None:
+            result = self._container.exec_run(["python3", "-c", script, *args])
+            if result.exit_code != 0:
+                raise RuntimeError(result.output.decode("utf-8", errors="replace").strip())
+
+        try:
+            run(
+                "from pathlib import Path; import sys; "
+                "Path(sys.argv[1]).touch(mode=0o644, exist_ok=False)",
+                temporary_path,
+            )
+            # Leave room for Base64 expansion below Linux's per-argument limit.
+            chunk_size = 48 * 1024
+            for start in range(0, len(content), chunk_size):
+                chunk = base64.b64encode(content[start:start + chunk_size]).decode("ascii")
+                run(
+                    "import base64, sys\n"
+                    "with open(sys.argv[1], 'ab') as stream:\n"
+                    "    stream.write(base64.b64decode(sys.argv[2]))",
+                    temporary_path,
+                    chunk,
+                )
+            run("import os, sys; os.replace(sys.argv[1], sys.argv[2])", temporary_path, path)
+        except Exception:
+            with suppress(Exception):
+                run(
+                    "from pathlib import Path; import sys; Path(sys.argv[1]).unlink(missing_ok=True)",
+                    temporary_path,
+                )
+            raise
 
     def upload_directory(self, local_dir: str, remote_dir: str) -> str:
         """上传整个目录到沙箱（tar 打包传输）"""
